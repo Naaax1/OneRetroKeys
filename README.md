@@ -1,21 +1,33 @@
 # RetroKeys One
 
-**Free, open-source on-screen keyboard for Windows, designed for one-handed use.**
+**Free, open-source Windows on-screen keyboard designed for one-handed use.**
 
-A compact retro-style keyboard for anyone who uses a computer with one hand, including people with limited mobility or temporary injuries.
+Compact retro-style controls for anyone who uses a computer with one hand, including people with limited mobility or temporary injuries.
 
-![RetroKeys One 4.3](screenshot.png)
+![RetroKeys One 4.4](screenshot.png)
 
 [Download RetroKeysOne.exe](../../releases/latest)
 
-Russian and English layouts, one-hand modes, one-click editing, sequential key combinations, voice typing, adjustable size and opacity. No installer or telemetry.
+### Important buttons
+
+- **🔍** — return to the last recognized editable field, including chat messages and search. Password fields are excluded; no typed text is stored.
+- **MIC / ON-OFF** — Windows voice typing / default microphone mute.
+- **ONE:L / ONE:R** — left/right-hand mode; click to cycle layouts.
+- **CTRL, ALT, SHIFT, WIN+** — press modifiers and the next key sequentially. **WIN** opens Start.
+- **COPY, PASTE, ALL, UNDO, REDO** — editing with one click.
+- **Blue −/+** changes size; **yellow −/+** changes opacity (40–100%).
 
 ## Русский
 
 **Бесплатная экранная клавиатура для Windows, разработанная для управления компьютером одной рукой.**
 
-Русская и английская раскладки, быстрые команды, сочетания клавиш по одному нажатию, голосовой ввод, настройки размера и прозрачности.
+- **Лупа** — возвращает в последнее распознанное поле ввода, в том числе в сообщения или поиск. Парольные поля исключены; текст не сохраняется.
+- **MIC / ON-OFF** — голосовой ввод Windows / микрофон.
+- **ONE:L / ONE:R** — режимы для левой и правой руки.
+- **CTRL, ALT, SHIFT, WIN+** — последовательные сочетания. **WIN** открывает «Пуск».
+- **COPY, PASTE, ALL, UNDO, REDO** — быстрые команды.
+- Голубые **−/+** — размер, жёлтые **−/+** — непрозрачность.
 
-[Скачать](../../releases/latest) · Windows 10/11, .NET Framework 4.x. Проверено на Windows 11; файл без цифровой подписи. Совместимость с отдельными приложениями может отличаться.
+[Скачать](../../releases/latest) · Windows 10/11, .NET Framework 4.x. Проверено на Windows 11; файл без цифровой подписи. Возврат фокуса зависит от доступности поля в приложении.
 
-Build: `powershell -File .\build.ps1` · MIT license · by n13.
+No installer, telemetry or account required. Build: `powershell -File .\build.ps1` · MIT · by n13.

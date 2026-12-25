@@ -54,8 +54,7 @@ namespace RetroKeys {
   }
  }
 
- // Tracks search-control identity in memory only. Never reads ValuePattern,
- // TextPattern, keystrokes, clipboard contents, or the user's search query.
+ // Tracks editable-control identity in memory only. Reads accessibility metadata (read-only state), never entered text, keystrokes or clipboard contents.
  sealed class SearchTracker:IDisposable {
   readonly System.Threading.AutoResetEvent wake=new System.Threading.AutoResetEvent(false);
   readonly object gate=new object();
@@ -77,7 +76,7 @@ namespace RetroKeys {
       s.Contains("\u043F\u043E\u0438\u0441\u043A") || s.Contains("\u043D\u0430\u0439\u0442\u0438") ||
       s.Contains("\u0438\u0441\u043A\u0430\u0442\u044C") || s.Contains("\u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u0437\u0430\u043F\u0440\u043E\u0441");
   }
-  static bool SearchControl(AutomationElement e){
+  static bool LegacySearchControl(AutomationElement e){
     if(e==null)return false;
     var c=e.Current;
     if(c.IsPassword || !c.IsEnabled || !c.IsKeyboardFocusable)return false;
@@ -97,35 +96,61 @@ namespace RetroKeys {
     }
     return false;
   }
+  // General editable fields, not just search boxes. Never inspect Value or GetText.
+  public static bool AcceptInputType(int kind,bool password,bool enabled,bool focusable,bool? readOnly,bool searchCombo){
+    if(password||!enabled||!focusable||readOnly==true)return false;
+    if(kind==ControlType.Edit.Id)return true;
+    if(kind==ControlType.ComboBox.Id)return readOnly==false||searchCombo;
+    // Rich text/contenteditable providers can expose a Document or custom control.
+    // Require positive evidence of editability instead of remembering a whole page.
+    return readOnly==false && (kind==ControlType.Document.Id||kind==ControlType.Custom.Id||kind==ControlType.Pane.Id||kind==ControlType.Group.Id);
+  }
+  static bool InputControl(AutomationElement e){
+    if(e==null)return false;
+    var c=e.Current;
+    if(c.IsPassword||!c.IsEnabled||!c.IsKeyboardFocusable)return false;
+    bool? readOnly=null;
+    object pattern;
+    if(e.TryGetCurrentPattern(ValuePattern.Pattern,out pattern)){
+      readOnly=((ValuePattern)pattern).Current.IsReadOnly;
+    }else if(e.TryGetCurrentPattern(TextPattern.Pattern,out pattern)){
+      try{
+        object ro=((TextPattern)pattern).DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
+        if(ro is bool)readOnly=(bool)ro;
+      }catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
+    }
+    bool searchCombo=c.ControlType==ControlType.ComboBox && readOnly!=true && LegacySearchControl(e);
+    return AcceptInputType(c.ControlType.Id,c.IsPassword,c.IsEnabled,c.IsKeyboardFocusable,readOnly,searchCombo);
+  }
   void Capture(){
     try{
       IntPtr window=Native.GetForegroundWindow();
       if(window==IntPtr.Zero || !Native.IsWindow(window))return;
       AutomationElement e=AutomationElement.FocusedElement;
-      if(e==null || e.Current.ProcessId==ownPid || !SearchControl(e))return;
+      if(e==null || e.Current.ProcessId==ownPid || !InputControl(e)||e.Current.IsOffscreen)return;
       if(Native.GetForegroundWindow()!=window)return;
       last=e;lastWindow=window;
     }catch(System.Runtime.InteropServices.COMException){}catch(ElementNotAvailableException){}catch(InvalidOperationException){}catch(UnauthorizedAccessException){}catch(Exception){}
   }
   string Restore(){
     try{
-      if(last==null || lastWindow==IntPtr.Zero)return "SEARCH > OPEN FIELD FIRST";
-      if(!Native.IsWindow(lastWindow)){last=null;return "SEARCH > WINDOW CLOSED";}
+      if(last==null || lastWindow==IntPtr.Zero)return "INPUT > CLICK A FIELD FIRST";
+      if(!Native.IsWindow(lastWindow)){last=null;return "INPUT > WINDOW CLOSED";}
       if(Native.IsIconic(lastWindow)){Native.ShowWindowAsync(lastWindow,9);System.Threading.Thread.Sleep(120);}
       if(Native.GetForegroundWindow()!=lastWindow){
         Native.SetForegroundWindow(lastWindow);
         System.Threading.Thread.Sleep(90);
       }
-      if(!SearchControl(last) || last.Current.IsOffscreen)return "SEARCH > FIELD CLOSED";
+      if(!InputControl(last) || last.Current.IsOffscreen)return "INPUT > FIELD CLOSED";
       last.SetFocus();
       System.Threading.Thread.Sleep(80);
       if(Native.GetForegroundWindow()==lastWindow &&
-          (last.Current.HasKeyboardFocus || Automation.Compare(last,AutomationElement.FocusedElement)))return "SEARCH > RESTORED";
-      return "SEARCH > CANNOT FOCUS";
-    }catch(ElementNotAvailableException){return "SEARCH > FIELD CLOSED";}
-     catch(System.Runtime.InteropServices.COMException){return "SEARCH > UNAVAILABLE";}
-     catch(InvalidOperationException){return "SEARCH > UNAVAILABLE";}
-     catch(UnauthorizedAccessException){return "SEARCH > NOT ACCESSIBLE";}catch(Exception){return "SEARCH > UNAVAILABLE";}
+          (last.Current.HasKeyboardFocus || Automation.Compare(last,AutomationElement.FocusedElement)))return "INPUT > RESTORED";
+      return "INPUT > CANNOT FOCUS";
+    }catch(ElementNotAvailableException){return "INPUT > FIELD CLOSED";}
+     catch(System.Runtime.InteropServices.COMException){return "INPUT > UNAVAILABLE";}
+     catch(InvalidOperationException){return "INPUT > UNAVAILABLE";}
+     catch(UnauthorizedAccessException){return "INPUT > NOT ACCESSIBLE";}catch(Exception){return "INPUT > UNAVAILABLE";}
   }
   void Loop(){
     try{
@@ -250,7 +275,7 @@ namespace RetroKeys {
   public RetroPanel(){
     Text="RetroKeys One";AutoScaleMode=AutoScaleMode.None;DoubleBuffered=true;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;BackColor=Bg;ClientSize=new Size(BaseWidth,BaseHeight);StartPosition=FormStartPosition.Manual;
     Rectangle a=Screen.PrimaryScreen.WorkingArea;Location=new Point(a.Right-Width-18,a.Bottom-Height-18);Font=new Font("Consolas",10,FontStyle.Regular);
-    header=LabelAt("RETROKEYS ONE 4.3 / n13",Accent,10,FontStyle.Bold,new Rectangle(11,5,195,25));header.Cursor=Cursors.SizeAll;header.MouseDown+=DragDown;header.MouseMove+=DragMove;header.MouseUp+=DragUp;Controls.Add(header);
+    header=LabelAt("RETROKEYS ONE 4.4 / n13",Accent,10,FontStyle.Bold,new Rectangle(11,5,195,25));header.Cursor=Cursors.SizeAll;header.MouseDown+=DragDown;header.MouseMove+=DragMove;header.MouseUp+=DragUp;Controls.Add(header);
     modeButton=LabelAt("ONE",Color.FromArgb(117,239,255),10,FontStyle.Bold,new Rectangle(207,5,62,25));
     modeButton.TextAlign=ContentAlignment.MiddleCenter;modeButton.Cursor=Cursors.Hand;modeButton.AccessibleName="Cycle classic, left and right hand modes";
     modeButton.Click+=(s,e)=>SetMode((oneMode+1)%3,true);Controls.Add(modeButton);
@@ -274,14 +299,14 @@ namespace RetroKeys {
     micKey.Label.ForeColor=Dim;
     searchKey=AddKey("SEARCH","SEARCH",392,34,46,32,()=>true);
     searchKey.Label.Text="";
-    searchKey.Label.AccessibleName="Restore last search field";
+    searchKey.Label.AccessibleName="Restore last editable input field";
     searchKey.Label.Paint+=(s,e)=>{var state=e.Graphics.Save();try{e.Graphics.ScaleTransform(searchKey.Label.Width/46f,searchKey.Label.Height/32f);DrawSearchIcon(e.Graphics);}finally{e.Graphics.Restore(state);}};
     tips=new ToolTip();
     tips.SetToolTip(dictationKey.Label,"\u0413\u043E\u043B\u043E\u0441\u043E\u0432\u043E\u0439 \u0432\u0432\u043E\u0434 (Win+H)");
     tips.SetToolTip(micKey.Label,"\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C / \u0432\u044B\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043E\u0441\u043D\u043E\u0432\u043D\u043E\u0439 \u043C\u0438\u043A\u0440\u043E\u0444\u043E\u043D");
     micTimer=new Timer();micTimer.Interval=1200;micTimer.Tick+=(s,e)=>RefreshMicState();
     Shown+=(s,e)=>{RefreshMicState();micTimer.Start();};
-    tips.SetToolTip(searchKey.Label,"\u0412\u0435\u0440\u043D\u0443\u0442\u044C\u0441\u044F \u043A \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0435\u043C\u0443 \u043F\u043E\u043B\u044E \u043F\u043E\u0438\u0441\u043A\u0430");
+    tips.SetToolTip(searchKey.Label,"Return to the last editable field (search, message or text; passwords excluded)");
     Shown+=(s,e)=>{searchTracker=new SearchTracker();};
     AddRow("\u0060qwertyuiop[]","ёйцукенгшщзхъ",73);
     AddRow("asdfghjkl;'","фывапролджэ",104);
@@ -517,13 +542,13 @@ namespace RetroKeys {
       statusTimer.Stop();statusTimer.Start();return;
     }
     if(key==searchKey){
-      if(searchTracker==null){status.Text="SEARCH > NOT READY";return;}
-      statusTimer.Stop();status.Text="SEARCH > RESTORING...";
+      if(searchTracker==null){status.Text="INPUT > NOT READY";return;}
+      statusTimer.Stop();status.Text="INPUT > RESTORING...";
       searchTracker.Request(result=>{
         if(IsDisposed || !IsHandleCreated)return;
         try{BeginInvoke((Action)(()=>{
           if(IsDisposed)return;
-          status.ForeColor=result=="SEARCH > RESTORED"?Accent:Dim;
+          status.ForeColor=result=="INPUT > RESTORED"?Accent:Dim;
           status.Text=result;statusTimer.Stop();statusTimer.Start();
         }));}catch(InvalidOperationException){}
       });
@@ -556,7 +581,7 @@ namespace RetroKeys {
     foreach(Control c in Controls){
       if(IsOneBox(c))continue;
       if(!ClientRectangle.Contains(c.Bounds))return false;
-      if(c==header && c.Text.Contains("ONE 4.3 / n13"))hasSignature=true;
+      if(c==header && c.Text.Contains("ONE 4.4 / n13"))hasSignature=true;
       foreach(Control other in Controls){if(c!=other && !IsOneBox(other) && c.Bounds.IntersectsWith(other.Bounds))return false;}
     }
         using(var bmp=new Bitmap(100,32))
@@ -570,6 +595,18 @@ namespace RetroKeys {
        !SearchTracker.SearchMarker("\u041F\u043E\u0438\u0441\u043A \u0432 \u043F\u0430\u043F\u043A\u0435") ||
        SearchTracker.SearchMarker("Password") || SearchTracker.SearchMarker("Message") ||
        SearchTracker.SearchMarker("Research notes"))return false;
+        if(!SearchTracker.AcceptInputType(ControlType.Edit.Id,false,true,true,false,false)||
+       !SearchTracker.AcceptInputType(ControlType.Edit.Id,false,true,true,null,false)||
+       !SearchTracker.AcceptInputType(ControlType.Document.Id,false,true,true,false,false)||
+       !SearchTracker.AcceptInputType(ControlType.Custom.Id,false,true,true,false,false)||
+       !SearchTracker.AcceptInputType(ControlType.ComboBox.Id,false,true,true,null,true)||
+       SearchTracker.AcceptInputType(ControlType.Edit.Id,true,true,true,false,false)||
+       SearchTracker.AcceptInputType(ControlType.Edit.Id,false,true,true,true,false)||
+       SearchTracker.AcceptInputType(ControlType.Edit.Id,false,false,true,false,false)||
+       SearchTracker.AcceptInputType(ControlType.Edit.Id,false,true,false,false,false)||
+       SearchTracker.AcceptInputType(ControlType.Document.Id,false,true,true,null,false)||
+       SearchTracker.AcceptInputType(ControlType.Button.Id,false,true,true,false,false))
+      return false;
         IntPtr testWindow=new IntPtr(123);
     if(!IsDeleteKey("\u2190") || !IsDeleteKey("BKSP") || IsDeleteKey("SPACE") ||
        DeleteRepeatDelay<300 || DeleteRepeatInterval>100 ||

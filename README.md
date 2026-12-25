@@ -16,6 +16,10 @@ RetroKeys is a tiny, portable, always-on-top keyboard inspired by old-school tra
 - Resize using the lower-right corner or the + / - buttons. Drag the title to move it.
 - No installer, no startup service, no account, and no telemetry.
 
+## Accessibility
+
+RetroKeys may help people who use a computer with one hand, whether because of a disability, an injury, or personal preference. Its resizable on-screen keys and Windows voice typing shortcut can make everyday typing easier using a mouse. Accessibility feedback and suggestions are welcome.
+
 ## Download
 
 Download **RetroKeys.exe** from the [latest release](../../releases/latest) and run it. A standard Windows 10 or 11 installation with .NET Framework 4.x is the target environment. Tested on Windows 11; compatibility with all other versions, apps and keyboard layouts is not guaranteed. The binary is unsigned.
@@ -37,6 +41,10 @@ It compiles RetroKeys.cs with the Windows .NET Framework C# compiler, embeds the
 ## Русский
 
 RetroKeys — компактная экранная клавиатура в стиле ретро-программ 1990-х и 2000-х. Русская и английская раскладки, знаки препинания, автоповтор удаления, голосовой ввод, управление основным микрофоном, возврат к последнему распознанному полю поиска и изменение размера. Скачайте EXE из Releases, установка не требуется на поддерживаемой системе.
+
+### Доступность
+
+RetroKeys может быть полезна людям, которые пользуются компьютером одной рукой, в том числе из-за травмы или ограниченной подвижности. Экранные клавиши с регулируемым размером и быстрый доступ к голосовому вводу Windows могут упростить набор текста мышью. Будем рады отзывам и предложениям по улучшению доступности.
 
 ## License
 

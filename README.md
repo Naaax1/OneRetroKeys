@@ -2,7 +2,7 @@
 
 **Free, open-source Windows on-screen keyboard designed for one-handed use.**
 
-Compact retro-style controls for anyone who uses a computer with one hand, including people with limited mobility or temporary injuries.
+Designed for people with disabilities, limited mobility or temporary injuries who use a computer with one hand or prefer voice input. Special buttons reduce the need for physical key combinations.
 
 ![RetroKeys One 4.4](screenshot.png)
 
@@ -20,6 +20,8 @@ Compact retro-style controls for anyone who uses a computer with one hand, inclu
 ## Русский
 
 **Бесплатная экранная клавиатура для Windows, разработанная для управления компьютером одной рукой.**
+
+Для людей с инвалидностью, ограниченной подвижностью или временными травмами. Специальные кнопки помогают работать одной рукой и использовать микрофон для голосового ввода.
 
 - **Лупа** — возвращает в последнее распознанное поле ввода, в том числе в сообщения или поиск. Парольные поля исключены; текст не сохраняется.
 - **MIC / ON-OFF** — голосовой ввод Windows / микрофон.

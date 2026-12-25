@@ -25,10 +25,26 @@ namespace RetroKeys {
   [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint msg; public ushort low, high; }
   const uint KEYUP=2, UNICODE=4;
   static INPUT Key(ushort vk, ushort scan, uint flags) {
-   INPUT i = new INPUT(); i.type=1; i.data.keyboard.vk=vk; i.data.keyboard.scan=scan; i.data.keyboard.flags=flags; return i;
+   INPUT i = new INPUT(); i.type=1; i.data.keyboard.vk=vk; i.data.keyboard.scan=scan; i.data.keyboard.flags=flags | ((vk>=0x21 && vk<=0x28 || vk==0x2D || vk==0x2E || vk==0x5B || vk==0x5C)?1u:0u); return i;
   }
   static bool Send(params INPUT[] input) { return SendInput((uint)input.Length,input,Marshal.SizeOf(typeof(INPUT)))==input.Length; }
   public static bool Chord(ushort modifier, ushort key) { return Send(Key(modifier,0,0),Key(key,0,0),Key(key,0,KEYUP),Key(modifier,0,KEYUP)); }
+  // Modifiers exist only inside this single SendInput batch; nothing stays physically held.
+  public static INPUT[] ModifiedSequence(int mask, ushort vk) {
+    var sequence=new System.Collections.Generic.List<INPUT>();
+    ushort[] modifiers={0x11,0x12,0x10,0x5B};
+    for(int i=0;i<modifiers.Length;i++)if((mask&(1<<i))!=0)sequence.Add(Key(modifiers[i],0,0));
+    sequence.Add(Key(vk,0,0));sequence.Add(Key(vk,0,KEYUP));
+    for(int i=modifiers.Length-1;i>=0;i--)if((mask&(1<<i))!=0)sequence.Add(Key(modifiers[i],0,KEYUP));
+    return sequence.ToArray();
+  }
+  public static bool Modified(int mask,ushort vk){return Send(ModifiedSequence(mask,vk));}
+  public static ushort ShortcutKey(string english){
+    if(english.Length!=1)return 0;
+    char c=Char.ToUpperInvariant(english[0]);
+    if(c>='A'&&c<='Z')return (ushort)c;
+    switch(c){case ' ':return 0x20;case ',':return 0xBC;case '.':return 0xBE;case '/':case '?':return 0xBF;case ';':return 0xBA;case '\'':return 0xDE;case '[':return 0xDB;case ']':return 0xDD;case '`':return 0xC0;default:return 0;}
+  }
   public static bool Tap(ushort vk) { return Send(Key(vk,0,0),Key(vk,0,KEYUP)); }
   public static bool Text(char ch) { return Send(Key(0,ch,UNICODE),Key(0,ch,UNICODE|KEYUP)); }
   public static string Language() {
@@ -187,7 +203,40 @@ namespace RetroKeys {
   System.Collections.Generic.List<Key> keys=new System.Collections.Generic.List<Key>(); Label lang,status,header; Key shiftKey;
   Timer timer,statusTimer,micTimer,deleteRepeatTimer; Control deleteRepeatOwner; IntPtr deleteRepeatWindow; const int DeleteRepeatDelay=400,DeleteRepeatInterval=65; SearchTracker searchTracker; Key searchKey,micKey,dictationKey; ToolTip tips; bool dragging,shift,resizing; Point startMouse,startWindow,resizeStartMouse; Point resizeAnchor;
   float scaleFactor=1f,resizeStartScale=1f;
-  const int BaseWidth=448,BaseHeight=220;
+  const int BaseWidth=448,BaseHeight=246,OneHeight=272;
+  int opacityPercent=100;
+  Label opacityLabel,opacityLess,opacityMore;
+  void ChangeOpacity(int value){opacityPercent=Math.Max(40,Math.Min(100,value));Opacity=opacityPercent/100.0;opacityLabel.Text=opacityPercent.ToString()+"%";}
+  // 0=classic, 1=left-hand layout, 2=right-hand layout.
+  int oneMode=0; bool ctrl,alt,win; Key ctrlKey,altKey,winKey;
+  Label modeButton;
+  readonly System.Collections.Generic.List<Key> oneKeys=new System.Collections.Generic.List<Key>();
+  int CurrentBaseHeight{get{return oneMode==0?BaseHeight:OneHeight;}}
+  int PendingMask{get{return (ctrl?1:0)|(alt?2:0)|(shift?4:0)|(win?8:0);}}
+  void ClearModifiers(){ctrl=false;alt=false;shift=false;win=false;RefreshLayout();}
+  bool SendVirtual(ushort vk){int mask=PendingMask;ClearModifiers();return Native.Modified(mask,vk);}
+  bool SendCharacter(char ch){
+    if(ctrl||alt||win){ushort vk=Native.ShortcutKey(ch.ToString());return vk!=0&&SendVirtual(vk);}
+    bool ok=Native.Text(ch);ClearModifiers();return ok;
+  }
+  bool Quick(int mask,ushort vk){ClearModifiers();return Native.Modified(mask,vk);}
+  bool ActiveModifier(Key k){return k==shiftKey&&shift || k==ctrlKey&&ctrl || k==altKey&&alt || k==winKey&&win;}
+  void SetMode(int mode,bool dock){
+    oneMode=mode;EndDeleteRepeat();ClearModifiers();
+    modeButton.Text=mode==0?"ONE":mode==1?"ONE:L":"ONE:R";
+    foreach(Key k in oneKeys)k.Box.Visible=mode!=0;
+    Point anchor=Location;
+    if(dock&&mode!=0){
+      Rectangle a=Screen.FromPoint(Location).WorkingArea;
+      anchor=new Point(mode==1?a.Left+12:a.Right-Width-12,a.Bottom-ScalePixel(CurrentBaseHeight)-12);
+    }
+    ScaleTo(scaleFactor,anchor,true);
+  }
+  Key AddOne(string name,int column,int row,Func<bool> action){
+    Key k=AddKey(name,name,23+column*64+(column>=4?12:0),227+row*26,60,22,action);
+    k.Label.Font=new Font("Consolas",9,FontStyle.Bold);
+    oneKeys.Add(k);k.Box.Visible=false;return k;
+  }
   const float MinScale=.70f,MaxScale=2.5f;
   Panel resizeGrip; Label scaleMinus,scalePlus;
   sealed class LayoutRecord {
@@ -199,23 +248,26 @@ namespace RetroKeys {
   }
   readonly System.Collections.Generic.List<LayoutRecord> scaleLayout=new System.Collections.Generic.List<LayoutRecord>(); string current="EN";
   public RetroPanel(){
-    Text="RetroKeys";AutoScaleMode=AutoScaleMode.None;DoubleBuffered=true;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;BackColor=Bg;ClientSize=new Size(BaseWidth,BaseHeight);StartPosition=FormStartPosition.Manual;
+    Text="RetroKeys One";AutoScaleMode=AutoScaleMode.None;DoubleBuffered=true;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;BackColor=Bg;ClientSize=new Size(BaseWidth,BaseHeight);StartPosition=FormStartPosition.Manual;
     Rectangle a=Screen.PrimaryScreen.WorkingArea;Location=new Point(a.Right-Width-18,a.Bottom-Height-18);Font=new Font("Consolas",10,FontStyle.Regular);
-    header=LabelAt("RETROKEYS  ::  V3.7  /  n13",Accent,11,FontStyle.Bold,new Rectangle(11,5,320,25));header.Cursor=Cursors.SizeAll;header.MouseDown+=DragDown;header.MouseMove+=DragMove;header.MouseUp+=DragUp;Controls.Add(header);
-    scaleMinus=LabelAt("[-]",Accent,10,FontStyle.Bold,new Rectangle(339,5,28,25));
-    scalePlus=LabelAt("[+]",Accent,10,FontStyle.Bold,new Rectangle(371,5,28,25));
+    header=LabelAt("RETROKEYS ONE 4.3 / n13",Accent,10,FontStyle.Bold,new Rectangle(11,5,195,25));header.Cursor=Cursors.SizeAll;header.MouseDown+=DragDown;header.MouseMove+=DragMove;header.MouseUp+=DragUp;Controls.Add(header);
+    modeButton=LabelAt("ONE",Color.FromArgb(117,239,255),10,FontStyle.Bold,new Rectangle(207,5,62,25));
+    modeButton.TextAlign=ContentAlignment.MiddleCenter;modeButton.Cursor=Cursors.Hand;modeButton.AccessibleName="Cycle classic, left and right hand modes";
+    modeButton.Click+=(s,e)=>SetMode((oneMode+1)%3,true);Controls.Add(modeButton);
+    scaleMinus=LabelAt("-",Color.FromArgb(117,239,255),11,FontStyle.Bold,new Rectangle(272,5,20,25));
+    scalePlus=LabelAt("+",Color.FromArgb(117,239,255),11,FontStyle.Bold,new Rectangle(294,5,20,25));
     foreach(Label l in new Label[]{scaleMinus,scalePlus}){l.Cursor=Cursors.Hand;l.TextAlign=ContentAlignment.MiddleCenter;Controls.Add(l);}
     scaleMinus.Click+=(s,e)=>ScaleTo(scaleFactor-.12f,Location);
     scalePlus.Click+=(s,e)=>ScaleTo(scaleFactor+.12f,Location);
     Label close=LabelAt("[X]",Accent,10,FontStyle.Bold,new Rectangle(406,5,32,25));close.Cursor=Cursors.Hand;close.TextAlign=ContentAlignment.MiddleCenter;close.Click+=(s,e)=>Close();Controls.Add(close);
     AddKey("RU / EN","RU / EN",10,34,76,32,()=>Native.Chord(0x5B,0x20));
-    AddKey(",",",",90,34,32,32,()=>Native.Text(','));
-    AddKey(".",".",126,34,32,32,()=>Native.Text('.'));
-    Key back=AddKey("\u2190","\u2190",162,34,100,32,()=>Native.Tap(0x08));
+    AddKey(",",",",90,34,32,32,()=>SendCharacter(','));
+    AddKey(".",".",126,34,32,32,()=>SendCharacter('.'));
+    Key back=AddKey("\u2190","\u2190",162,34,100,32,()=>SendVirtual(0x08));
     back.Label.Text="";
     back.Label.AccessibleName="Backspace";
     back.Label.Paint+=(s,e)=>{var state=e.Graphics.Save();try{e.Graphics.ScaleTransform(back.Label.Width/100f,back.Label.Height/32f);DrawOutlineArrow(e.Graphics);}finally{e.Graphics.Restore(state);}};
-    AddKey("/","/",266,34,32,32,()=>Native.Text('/'));
+    AddKey("/","/",266,34,32,32,()=>SendCharacter('/'));
     dictationKey=AddKey("MIC","MIC",302,34,41,32,()=>Native.Chord(0x5B,0x48));
     micKey=AddKey("MUTE","MUTE",347,34,41,32,()=>true);
     micKey.Label.Text="--";micKey.Label.AccessibleName="Toggle default microphone mute";
@@ -234,14 +286,52 @@ namespace RetroKeys {
     AddRow("\u0060qwertyuiop[]","ёйцукенгшщзхъ",73);
     AddRow("asdfghjkl;'","фывапролджэ",104);
     AddRow("zxcvbnm,./","ячсмитьбю.",135);
-    shiftKey=AddKey("SHIFT","SHIFT",10,167,70,30,()=>{shift=!shift;RefreshLayout();return true;});
-    AddKey("SPACE","SPACE",85,167,183,30,()=>Native.Text(' '));
-    AddKey("?","?",273,167,31,30,()=>Native.Text('?'));
-    AddKey("BKSP","BKSP",309,167,63,30,()=>Native.Tap(0x08));
-    AddKey("ENTER","ENTER",377,167,61,30,()=>Native.Tap(0x0D));
-    lang=LabelAt("LAYOUT: --",Accent,8,FontStyle.Bold,new Rectangle(10,201,125,16));Controls.Add(lang);
-    status=LabelAt("READY  /  ALWAYS ON TOP",Dim,8,FontStyle.Regular,new Rectangle(137,201,289,16));status.TextAlign=ContentAlignment.MiddleRight;Controls.Add(status);
-    resizeGrip=new Panel();resizeGrip.Bounds=new Rectangle(430,202,16,16);
+    Key esc=AddKey("ESC","ESC",10,167,37,22,()=>SendVirtual(0x1B));
+    Key tab=AddKey("TAB","TAB",50,167,37,22,()=>SendVirtual(0x09));
+    ctrlKey=AddKey("CTRL","CTRL",90,167,42,22,()=>{ctrl=!ctrl;RefreshLayout();return true;});
+    Key windows=AddKey("WIN","WIN",135,167,38,22,()=>Quick(0,0x5B));
+    altKey=AddKey("ALT","ALT",176,167,37,22,()=>{alt=!alt;RefreshLayout();return true;});
+    winKey=AddKey("WIN+","WIN+",216,167,42,22,()=>{win=!win;RefreshLayout();return true;});
+    Key home=AddKey("HOME","HOME",268,167,42,22,()=>SendVirtual(0x24));
+    Key end=AddKey("END","END",313,167,38,22,()=>SendVirtual(0x23));
+    Key del=AddKey("DEL","DEL",354,167,38,22,()=>SendVirtual(0x2E));
+    Key next=AddKey("NEXT","NEXT",395,167,43,22,()=>Quick(2,0x09));
+    tips.SetToolTip(winKey.Label,"Press WIN+ and then a letter, e.g. E (Explorer)");
+    tips.SetToolTip(windows.Label,"Open Windows Start menu");
+    tips.SetToolTip(next.Label,"Switch window (Alt+Tab)");
+    foreach(Key k in new Key[]{esc,tab,ctrlKey,windows,altKey,winKey,home,end,del,next}){k.Label.Font=new Font("Consolas",9,FontStyle.Bold);k.Label.ForeColor=Color.FromArgb(117,239,255);k.Label.AccessibleName=k.En;}
+    
+    opacityLess=LabelAt("-",Color.FromArgb(255,220,112),11,FontStyle.Bold,new Rectangle(320,5,18,25));
+    opacityLabel=LabelAt("100%",Color.FromArgb(255,220,112),9,FontStyle.Bold,new Rectangle(339,5,39,25));
+    opacityMore=LabelAt("+",Color.FromArgb(255,220,112),11,FontStyle.Bold,new Rectangle(379,5,23,25));
+    foreach(Label l in new Label[]{opacityLess,opacityLabel,opacityMore}){l.Cursor=Cursors.Hand;l.TextAlign=ContentAlignment.MiddleCenter;Controls.Add(l);}
+    opacityLess.AccessibleName="Decrease opacity";opacityMore.AccessibleName="Increase opacity";opacityLabel.AccessibleName="Restore full opacity";
+    opacityLess.Click+=(s,e)=>ChangeOpacity(opacityPercent-10);
+    opacityMore.Click+=(s,e)=>ChangeOpacity(opacityPercent+10);
+    opacityLabel.Click+=(s,e)=>ChangeOpacity(100);
+    tips.SetToolTip(opacityLabel,"Opacity: click to reset to 100%");
+    tips.SetToolTip(opacityLess,"Reduce opacity (minimum 40%)");
+    tips.SetToolTip(opacityMore,"Increase opacity");
+    shiftKey=AddKey("SHIFT","SHIFT",10,193,70,30,()=>{shift=!shift;RefreshLayout();return true;});
+    AddKey("SPACE","SPACE",85,193,183,30,()=>SendCharacter(' '));
+    AddKey("?","?",273,193,31,30,()=>SendCharacter('?'));
+    AddKey("BKSP","BKSP",309,193,63,30,()=>SendVirtual(0x08));
+    AddKey("ENTER","ENTER",377,193,61,30,()=>SendVirtual(0x0D));
+    
+    AddOne("ALL",0,0,()=>Quick(1,0x41));
+    AddOne("CUT",1,0,()=>Quick(1,0x58));
+    AddOne("COPY",2,0,()=>Quick(1,0x43));
+    AddOne("PASTE",3,0,()=>Quick(1,0x56));
+    AddOne("UNDO",4,0,()=>Quick(1,0x5A));
+    AddOne("REDO",5,0,()=>Quick(1,0x59));
+    foreach(Key k in oneKeys){
+      if(k.En=="UNDO"||k.En=="REDO")k.Label.ForeColor=Color.FromArgb(255,220,112);
+    }
+    tips.SetToolTip(modeButton,"Classic / left hand / right hand. Click to switch.");
+    foreach(Key k in oneKeys){k.Label.AccessibleName=k.En; tips.SetToolTip(k.Label,k.En=="WIN+"?"Press WIN+ and then a letter, e.g. E (Explorer)":k.En=="ALL"?"Select all (Ctrl+A)":k.En);}
+    lang=LabelAt("LAYOUT: --",Accent,8,FontStyle.Bold,new Rectangle(10,227,125,16));Controls.Add(lang);
+    status=LabelAt("READY  /  ALWAYS ON TOP",Dim,8,FontStyle.Regular,new Rectangle(137,227,289,16));status.TextAlign=ContentAlignment.MiddleRight;Controls.Add(status);
+    resizeGrip=new Panel();resizeGrip.Bounds=new Rectangle(430,228,16,16);
     resizeGrip.Cursor=Cursors.SizeNWSE;resizeGrip.AccessibleName="Resize keyboard";resizeGrip.BackColor=Bg;
     resizeGrip.Paint+=(s,e)=>DrawResizeGrip(e.Graphics,resizeGrip.Width,resizeGrip.Height);
     resizeGrip.MouseDown+=ResizeDown;resizeGrip.MouseMove+=ResizeMove;resizeGrip.MouseUp+=ResizeUp;
@@ -274,9 +364,9 @@ namespace RetroKeys {
     Panel box=new Panel();box.Bounds=new Rectangle(x,y,w,h);box.BackColor=KeyBg;box.Cursor=Cursors.Hand;
     Label label=LabelAt(en,KeyColor(en,y,action==null),action==null?13:10,FontStyle.Bold,new Rectangle(0,0,w,h));label.TextAlign=ContentAlignment.MiddleCenter;label.Cursor=Cursors.Hand;
     Key key=new Key(box,label,en,ru,action);keys.Add(key);
-    box.Paint+=(s,e)=>{using(Pen p=new Pen(key==shiftKey&&shift?Accent:Border)){e.Graphics.DrawRectangle(p,0,0,box.ClientSize.Width-1,box.ClientSize.Height-1);}};
+    box.Paint+=(s,e)=>{using(Pen p=new Pen(ActiveModifier(key)?Accent:Border)){e.Graphics.DrawRectangle(p,0,0,box.ClientSize.Width-1,box.ClientSize.Height-1);}};
     EventHandler enter=(s,e)=>{box.BackColor=Hover;};
-    EventHandler leave=(s,e)=>{if(!box.ClientRectangle.Contains(box.PointToClient(Cursor.Position)))box.BackColor=KeyBg;};
+    EventHandler leave=(s,e)=>{if(!box.ClientRectangle.Contains(box.PointToClient(Cursor.Position)))box.BackColor=ActiveModifier(key)?Hover:KeyBg;};
     EventHandler click=(s,e)=>Activate(key);
     foreach(Control c in new Control[]{box,label}){
       c.MouseEnter+=enter;c.MouseLeave+=leave;
@@ -321,13 +411,13 @@ namespace RetroKeys {
   void RecordLayout(Control parent){
     foreach(Control c in parent.Controls){scaleLayout.Add(new LayoutRecord(c));RecordLayout(c);}
   }
-  void ScaleTo(float requested,Point anchor){
+  void ScaleTo(float requested,Point anchor,bool force=false){
     Rectangle area=Screen.FromPoint(anchor).WorkingArea;
-    float limit=Math.Min(MaxScale,Math.Min(area.Width/(float)BaseWidth,area.Height/(float)BaseHeight));
+    float limit=Math.Min(MaxScale,Math.Min(area.Width/(float)BaseWidth,area.Height/(float)CurrentBaseHeight));
     float low=Math.Min(MinScale,limit);
     float next=Math.Max(low,Math.Min(limit,requested));
-    int w=(int)Math.Round(BaseWidth*next),h=(int)Math.Round(BaseHeight*next);
-    if(w==ClientSize.Width && h==ClientSize.Height)return;
+    int w=(int)Math.Round(BaseWidth*next),h=(int)Math.Round(CurrentBaseHeight*next);
+    if(!force && w==ClientSize.Width && h==ClientSize.Height)return;
     scaleFactor=next;
     SuspendLayout();
     try{
@@ -335,6 +425,8 @@ namespace RetroKeys {
       foreach(LayoutRecord r in scaleLayout){
         if(r.Target.IsDisposed)continue;
         Rectangle b=r.Original;
+        if(oneMode!=0 && (r.Target==lang||r.Target==status||r.Target==resizeGrip))b.Offset(0,OneHeight-BaseHeight);
+        if(oneMode==2){foreach(Key k in oneKeys)if(r.Target==k.Box){b.X=BaseWidth-b.Right;break;}}
         int left=ScalePixel(b.Left),top=ScalePixel(b.Top);
         if(r.Target is Label && r.Target.Parent is Panel && b.Left==0 && b.Top==0)
           r.Target.Bounds=r.Target.Parent.ClientRectangle;
@@ -363,19 +455,21 @@ namespace RetroKeys {
     if(!resizing)return;
     if((Control.MouseButtons&MouseButtons.Left)==0){resizing=false;resizeGrip.Capture=false;return;}
     Point p=Cursor.Position;
-    float dx=(p.X-resizeStartMouse.X)/(float)BaseWidth,dy=(p.Y-resizeStartMouse.Y)/(float)BaseHeight;
+    float dx=(p.X-resizeStartMouse.X)/(float)BaseWidth,dy=(p.Y-resizeStartMouse.Y)/(float)CurrentBaseHeight;
     float change=Math.Abs(dx)>Math.Abs(dy)?dx:dy;
     ScaleTo(resizeStartScale+change,resizeAnchor);
   }
   void ResizeUp(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Left){resizing=false;resizeGrip.Capture=false;}}
   bool LayoutFits(Control parent){
     foreach(Control c in parent.Controls){
+      if(oneMode==0 && IsOneBox(c))continue;
       if(!parent.ClientRectangle.Contains(c.Bounds))return false;
-      foreach(Control other in parent.Controls)if(c!=other && c.Bounds.IntersectsWith(other.Bounds))return false;
+      foreach(Control other in parent.Controls)if(c!=other && !(oneMode==0&&IsOneBox(other)) && c.Bounds.IntersectsWith(other.Bounds))return false;
       if(!LayoutFits(c))return false;
     }
     return true;
   }
+  bool IsOneBox(Control control){foreach(Key k in oneKeys)if(k.Box==control)return true;return false;}
   void DrawOutlineArrow(Graphics g){
     Point[] arrow={new Point(24,16),new Point(38,6),new Point(38,12),new Point(76,12),new Point(76,20),new Point(38,20),new Point(38,26)};
     g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
@@ -405,6 +499,7 @@ namespace RetroKeys {
     string actual=Native.Language();if(actual=="RU"||actual=="EN")current=actual;
     foreach(Key k in keys){if(k.Action==null)k.Label.Text=TextFor(k);}
     if(shiftKey!=null){shiftKey.Label.Text=shift?"SHIFT*":"SHIFT";shiftKey.Box.BackColor=shift?Hover:KeyBg;shiftKey.Box.Invalidate();}
+    foreach(Key k in new Key[]{ctrlKey,altKey,winKey})if(k!=null){k.Label.Text=k.En+(ActiveModifier(k)?"*":"");k.Box.BackColor=ActiveModifier(k)?Hover:KeyBg;k.Box.Invalidate();}
     if(lang!=null)lang.Text="LAYOUT: "+current;
   }
   void ShowMicState(bool available,bool muted){
@@ -436,13 +531,15 @@ namespace RetroKeys {
     }
     bool ok;
     if(key.Action!=null){ok=key.Action();}
-    else {string t=TextFor(key);ok=Native.Text(t[0]);if(shift){shift=false;RefreshLayout();}}
+    else {string t=TextFor(key);if(ctrl||alt||win){ushort vk=Native.ShortcutKey(key.En);ok=vk!=0&&SendVirtual(vk);}else ok=SendCharacter(t[0]);}
+    if(key==ctrlKey||key==altKey||key==shiftKey||key==winKey){status.Text="MODIFIERS > "+((PendingMask&1)!=0?"CTRL ":"")+((PendingMask&2)!=0?"ALT ":"")+((PendingMask&4)!=0?"SHIFT ":"")+((PendingMask&8)!=0?"WIN":"");statusTimer.Stop();statusTimer.Start();return;}
     status.ForeColor=ok?Accent:Dim;status.Text=ok?"SENT  >  "+key.En:"INPUT BLOCKED  /  CHECK TARGET";
     statusTimer.Stop();statusTimer.Start();
   }
   void DragDown(object s,MouseEventArgs e){if(e.Button==MouseButtons.Left){dragging=true;startMouse=Cursor.Position;startWindow=Location;header.Capture=true;}}
   void DragMove(object s,MouseEventArgs e){if(dragging){Point p=Cursor.Position;Location=new Point(startWindow.X+p.X-startMouse.X,startWindow.Y+p.Y-startMouse.Y);}}
   void DragUp(object s,MouseEventArgs e){dragging=false;header.Capture=false;}
+  public void StartOneHand(){SetMode(2,true);}
   public bool SelfTest(){
     string en="",ru="";foreach(Key k in keys){if(k.Action==null){en+=k.En;ru+=k.Ru;}}
     foreach(char c in "abcdefghijklmnopqrstuvwxyz")if(en.IndexOf(c)<0)return false;
@@ -451,15 +548,16 @@ namespace RetroKeys {
     foreach(Key k in keys){
       if(k.En=="\u2190" && k.Label.Text=="" && k.Box.Left==162 && k.Box.Top==34 && k.Box.Width>=100 && k.Action!=null) hasDelete=true;
       if(k.En=="/" && k.Box.Top==34 && k.Action!=null)hasSlash=true;
-      if(k.En=="?" && k.Ru=="?" && k.Box.Width==31 && k.Box.Top==167 && k.Action!=null)hasQuestion=true;
+      if(k.En=="?" && k.Ru=="?" && k.Box.Width==31 && k.Box.Top==193 && k.Action!=null)hasQuestion=true;
       if(k==searchKey && k.Box.Top==34 && k.Box.Left==392 && k.Label.Text=="")hasSearch=true;
       if(k==micKey && k.En=="MUTE" && k.Box.Left==347 && k.Label.Text=="--")hasMic=true;
       if(k==dictationKey && k.En=="MIC" && k.Box.Left==302)hasDictation=true;
     }
     foreach(Control c in Controls){
+      if(IsOneBox(c))continue;
       if(!ClientRectangle.Contains(c.Bounds))return false;
-      if(c==header && c.Text.Contains("V3.7  /  n13"))hasSignature=true;
-      foreach(Control other in Controls){if(c!=other && c.Bounds.IntersectsWith(other.Bounds))return false;}
+      if(c==header && c.Text.Contains("ONE 4.3 / n13"))hasSignature=true;
+      foreach(Control other in Controls){if(c!=other && !IsOneBox(other) && c.Bounds.IntersectsWith(other.Bounds))return false;}
     }
         using(var bmp=new Bitmap(100,32))
     using(var g=Graphics.FromImage(bmp)){
@@ -486,14 +584,34 @@ namespace RetroKeys {
     if(ClientSize.Width>=BaseWidth || !LayoutFits(this))return false;
     ScaleTo(1f,oldLocation);
     if(ClientSize.Width!=BaseWidth || ClientSize.Height!=BaseHeight || !LayoutFits(this))return false;
-    return hasDelete && hasSlash && hasSignature && hasSearch && hasQuestion && hasMic && hasDictation && keys.Count==47 && (CreateParams.ExStyle & WS_EX_NOACTIVATE)!=0 && Marshal.SizeOf(typeof(Native.INPUT))==(IntPtr.Size==8?40:28);
+    if(oneKeys.Count!=6||Native.ShortcutKey("c")!=0x43)return false;
+    bool gotHome=false,gotEnd=false,gotDel=false;
+    foreach(Key k in keys){if(k.En=="HOME")gotHome=k.Box.Top==167&&k.Action!=null;if(k.En=="END")gotEnd=k.Box.Top==167&&k.Action!=null;if(k.En=="DEL")gotDel=k.Box.Top==167&&k.Action!=null;}
+    if(!gotHome||!gotEnd||!gotDel)return false;
+    ChangeOpacity(0);if(opacityPercent!=40||Math.Abs(Opacity-.4)>.01||opacityLabel.Text!="40%")return false;
+    ChangeOpacity(70);if(opacityPercent!=70||Math.Abs(Opacity-.7)>.01)return false;
+    ChangeOpacity(120);if(opacityPercent!=100||Opacity!=1||opacityLabel.Text!="100%")return false;
+    var seq=Native.ModifiedSequence(7,0x43);
+    if(seq.Length!=8||seq[0].data.keyboard.vk!=0x11||seq[3].data.keyboard.vk!=0x43||seq[4].data.keyboard.flags!=2||seq[7].data.keyboard.vk!=0x11||seq[7].data.keyboard.flags!=2)return false;
+    SetMode(1,false);
+    if(ClientSize.Height!=OneHeight||!LayoutFits(this)||ctrlKey.Box.Left!=90||oneKeys[0].Box.Left!=23)return false;
+    ctrlKey.Action();altKey.Action();shiftKey.Action();winKey.Action();if(PendingMask!=15)return false;
+    var winSeq=Native.ModifiedSequence(8,0x45);if(winSeq.Length!=4||winSeq[0].data.keyboard.vk!=0x5B||winSeq[0].data.keyboard.flags!=1||winSeq[1].data.keyboard.vk!=0x45||winSeq[3].data.keyboard.flags!=3)return false;
+    ClearModifiers();if(PendingMask!=0)return false;
+    SetMode(2,false);
+    if(ctrlKey.Box.Left!=90||oneKeys[0].Box.Left!=BaseWidth-23-60||!LayoutFits(this))return false;
+    ScaleTo(1.40f,oldLocation);if(!LayoutFits(this))return false;
+    ScaleTo(.75f,oldLocation);if(!LayoutFits(this))return false;
+    ScaleTo(1f,oldLocation);
+    SetMode(0,false);if(ClientSize.Height!=BaseHeight||!LayoutFits(this))return false;
+    return hasDelete && hasSlash && hasSignature && hasSearch && hasQuestion && hasMic && hasDictation && keys.Count==63 && (CreateParams.ExStyle & WS_EX_NOACTIVATE)!=0 && Marshal.SizeOf(typeof(Native.INPUT))==(IntPtr.Size==8?40:28);
   }
  }
  static class Program {
   [STAThread] static int Main(string[] args){
     if(args.Length>0 && args[0]=="--miccheck"){bool muted;return Microphone.ReadMute(out muted)?0:3;}
     Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
-    using(var panel=new RetroPanel()){if(args.Length>0 && args[0]=="--selftest")return panel.SelfTest()?0:2;Application.Run(panel);return 0;}
+    using(var panel=new RetroPanel()){if(args.Length>0 && args[0]=="--selftest")return panel.SelfTest()?0:2;panel.StartOneHand();Application.Run(panel);return 0;}
   }
  }
 }

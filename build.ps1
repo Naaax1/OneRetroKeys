@@ -10,7 +10,7 @@ $source = Join-Path $root 'RetroKeys.cs'
 $icon = Join-Path $root 'RetroKeys.ico'
 $outdir = Join-Path $root 'dist'
 New-Item -ItemType Directory -Path $outdir -Force | Out-Null
-$exe = Join-Path $outdir 'RetroKeys.exe'
+$exe = Join-Path $outdir 'RetroKeysOne.exe'
 & $csc /nologo /target:winexe /platform:anycpu /optimize+ /win32icon:$icon /out:$exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:"$wpf\UIAutomationClient.dll" /reference:"$wpf\UIAutomationTypes.dll" /reference:"$wpf\WindowsBase.dll" $source
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
 $p = Start-Process -FilePath $exe -ArgumentList '--selftest' -PassThru -Wait -WindowStyle Hidden

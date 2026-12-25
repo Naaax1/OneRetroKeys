@@ -1,0 +1,499 @@
+﻿using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms; using System.Windows.Automation;
+
+namespace RetroKeys {
+ static class Native {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int command);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+  [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint idThread);
+  [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, INPUT[] inputs, int size);
+
+  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion data; }
+  [StructLayout(LayoutKind.Explicit)] public struct InputUnion {
+   [FieldOffset(0)] public KEYBDINPUT keyboard;
+   [FieldOffset(0)] public MOUSEINPUT mouse;
+   [FieldOffset(0)] public HARDWAREINPUT hardware;
+  }
+  [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public UIntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public uint mouseData, flags, time; public UIntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint msg; public ushort low, high; }
+  const uint KEYUP=2, UNICODE=4;
+  static INPUT Key(ushort vk, ushort scan, uint flags) {
+   INPUT i = new INPUT(); i.type=1; i.data.keyboard.vk=vk; i.data.keyboard.scan=scan; i.data.keyboard.flags=flags; return i;
+  }
+  static bool Send(params INPUT[] input) { return SendInput((uint)input.Length,input,Marshal.SizeOf(typeof(INPUT)))==input.Length; }
+  public static bool Chord(ushort modifier, ushort key) { return Send(Key(modifier,0,0),Key(key,0,0),Key(key,0,KEYUP),Key(modifier,0,KEYUP)); }
+  public static bool Tap(ushort vk) { return Send(Key(vk,0,0),Key(vk,0,KEYUP)); }
+  public static bool Text(char ch) { return Send(Key(0,ch,UNICODE),Key(0,ch,UNICODE|KEYUP)); }
+  public static string Language() {
+    IntPtr h=GetForegroundWindow(); if(h==IntPtr.Zero) return "--";
+    long layout=GetKeyboardLayout(GetWindowThreadProcessId(h,IntPtr.Zero)).ToInt64();
+    int primary=(int)(layout & 0x3ff); return primary==0x19?"RU":primary==9?"EN":"--";
+  }
+ }
+
+ // Tracks search-control identity in memory only. Never reads ValuePattern,
+ // TextPattern, keystrokes, clipboard contents, or the user's search query.
+ sealed class SearchTracker:IDisposable {
+  readonly System.Threading.AutoResetEvent wake=new System.Threading.AutoResetEvent(false);
+  readonly object gate=new object();
+  readonly System.Threading.Thread worker;
+  readonly int ownPid=System.Diagnostics.Process.GetCurrentProcess().Id;
+  volatile bool stopping;
+  Action<string> pending;
+  AutomationElement last;
+  IntPtr lastWindow;
+  public SearchTracker(){
+    worker=new System.Threading.Thread(Loop);
+    worker.IsBackground=true;worker.SetApartmentState(System.Threading.ApartmentState.MTA);worker.Start();
+  }
+  public static bool SearchMarker(string name){
+    if(String.IsNullOrWhiteSpace(name))return false;
+    string s=name.ToLowerInvariant();
+    if(s.Contains("research"))return false;
+    return s.Contains("search") || s.Contains("find") || s.Contains("omnibox") ||
+      s.Contains("\u043F\u043E\u0438\u0441\u043A") || s.Contains("\u043D\u0430\u0439\u0442\u0438") ||
+      s.Contains("\u0438\u0441\u043A\u0430\u0442\u044C") || s.Contains("\u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u0437\u0430\u043F\u0440\u043E\u0441");
+  }
+  static bool SearchControl(AutomationElement e){
+    if(e==null)return false;
+    var c=e.Current;
+    if(c.IsPassword || !c.IsEnabled || !c.IsKeyboardFocusable)return false;
+    if(c.ControlType!=ControlType.Edit && c.ControlType!=ControlType.ComboBox)return false;
+    if(SearchMarker(c.AutomationId) || SearchMarker(c.Name))return true;
+    // Some applications expose a search role on its immediate container.
+    var p=e;
+    for(int i=0;i<3;i++){
+      p=TreeWalker.ControlViewWalker.GetParent(p);
+      if(p==null)break;
+      var parent=p.Current;
+      if(parent.ControlType==ControlType.Window || parent.ControlType==ControlType.Document)break;
+      if((parent.ControlType==ControlType.Group || parent.ControlType==ControlType.Pane ||
+          parent.ControlType==ControlType.Custom || parent.ControlType==ControlType.ComboBox ||
+          parent.ControlType==ControlType.ToolBar) &&
+          (SearchMarker(parent.AutomationId)||SearchMarker(parent.Name)))return true;
+    }
+    return false;
+  }
+  void Capture(){
+    try{
+      IntPtr window=Native.GetForegroundWindow();
+      if(window==IntPtr.Zero || !Native.IsWindow(window))return;
+      AutomationElement e=AutomationElement.FocusedElement;
+      if(e==null || e.Current.ProcessId==ownPid || !SearchControl(e))return;
+      if(Native.GetForegroundWindow()!=window)return;
+      last=e;lastWindow=window;
+    }catch(System.Runtime.InteropServices.COMException){}catch(ElementNotAvailableException){}catch(InvalidOperationException){}catch(UnauthorizedAccessException){}catch(Exception){}
+  }
+  string Restore(){
+    try{
+      if(last==null || lastWindow==IntPtr.Zero)return "SEARCH > OPEN FIELD FIRST";
+      if(!Native.IsWindow(lastWindow)){last=null;return "SEARCH > WINDOW CLOSED";}
+      if(Native.IsIconic(lastWindow)){Native.ShowWindowAsync(lastWindow,9);System.Threading.Thread.Sleep(120);}
+      if(Native.GetForegroundWindow()!=lastWindow){
+        Native.SetForegroundWindow(lastWindow);
+        System.Threading.Thread.Sleep(90);
+      }
+      if(!SearchControl(last) || last.Current.IsOffscreen)return "SEARCH > FIELD CLOSED";
+      last.SetFocus();
+      System.Threading.Thread.Sleep(80);
+      if(Native.GetForegroundWindow()==lastWindow &&
+          (last.Current.HasKeyboardFocus || Automation.Compare(last,AutomationElement.FocusedElement)))return "SEARCH > RESTORED";
+      return "SEARCH > CANNOT FOCUS";
+    }catch(ElementNotAvailableException){return "SEARCH > FIELD CLOSED";}
+     catch(System.Runtime.InteropServices.COMException){return "SEARCH > UNAVAILABLE";}
+     catch(InvalidOperationException){return "SEARCH > UNAVAILABLE";}
+     catch(UnauthorizedAccessException){return "SEARCH > NOT ACCESSIBLE";}catch(Exception){return "SEARCH > UNAVAILABLE";}
+  }
+  void Loop(){
+    try{
+      while(!stopping){
+        Action<string> request;
+        lock(gate){request=pending;pending=null;}
+        if(request!=null){string result=Restore();try{request(result);}catch(InvalidOperationException){}}
+        else Capture();
+        wake.WaitOne(250);
+      }
+    }finally{wake.Dispose();}
+  }
+  public void Request(Action<string> callback){
+    if(stopping)return;
+    lock(gate){pending=callback;}
+    try{wake.Set();}catch(ObjectDisposedException){}
+  }
+  public void Dispose(){stopping=true;try{wake.Set();}catch(ObjectDisposedException){}}
+ }
+ // Core Audio endpoint mute; never captures, records or transmits audio.
+ static class Microphone {
+  [ComImport,Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Enumerator {}
+  [ComImport,Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IDeviceEnumerator {
+    [PreserveSig] int EnumAudioEndpoints(int flow,uint state,out IntPtr collection);
+    [PreserveSig] int GetDefaultAudioEndpoint(int flow,int role,out IDevice device);
+  }
+  [ComImport,Guid("D666063F-1587-4E43-81F1-B948E807363F"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IDevice {
+    [PreserveSig] int Activate(ref Guid iid,uint clsctx,IntPtr activationParams,[MarshalAs(UnmanagedType.IUnknown)] out object instance);
+  }
+  [ComImport,Guid("5CDF2C82-841E-4546-9722-0CF74078229A"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IEndpointVolume {
+    [PreserveSig] int RegisterControlChangeNotify(IntPtr notify);
+    [PreserveSig] int UnregisterControlChangeNotify(IntPtr notify);
+    [PreserveSig] int GetChannelCount(out uint channels);
+    [PreserveSig] int SetMasterVolumeLevel(float level,ref Guid context);
+    [PreserveSig] int SetMasterVolumeLevelScalar(float level,ref Guid context);
+    [PreserveSig] int GetMasterVolumeLevel(out float level);
+    [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+    [PreserveSig] int SetChannelVolumeLevel(uint channel,float level,ref Guid context);
+    [PreserveSig] int SetChannelVolumeLevelScalar(uint channel,float level,ref Guid context);
+    [PreserveSig] int GetChannelVolumeLevel(uint channel,out float level);
+    [PreserveSig] int GetChannelVolumeLevelScalar(uint channel,out float level);
+    [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute,ref Guid context);
+    [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+  }
+  static void Release(object obj){if(obj!=null && Marshal.IsComObject(obj))try{Marshal.ReleaseComObject(obj);}catch{}}
+  static bool Endpoint(bool toggle,out bool muted){
+    muted=false;IDeviceEnumerator enumerator=null;IDevice device=null;object volumeObject=null;
+    try{
+      enumerator=(IDeviceEnumerator)new Enumerator();
+      if(enumerator.GetDefaultAudioEndpoint(1,0,out device)<0 || device==null)return false;
+      Guid iid=typeof(IEndpointVolume).GUID;
+      if(device.Activate(ref iid,23,IntPtr.Zero,out volumeObject)<0 || volumeObject==null)return false;
+      IEndpointVolume volume=(IEndpointVolume)volumeObject;
+      if(volume.GetMute(out muted)<0)return false;
+      if(!toggle)return true;
+      bool desired=!muted;Guid context=Guid.Empty;
+      if(volume.SetMute(desired,ref context)<0)return false;
+      return volume.GetMute(out muted)>=0 && muted==desired;
+    }catch(Exception){return false;}
+     finally{Release(volumeObject);Release(device);Release(enumerator);}
+  }
+  public static bool ReadMute(out bool muted){return Endpoint(false,out muted);}
+  public static bool Toggle(out bool muted){return Endpoint(true,out muted);}
+ }
+ sealed class RetroPanel:Form {
+  const int WS_EX_NOACTIVATE=0x08000000, WS_EX_TOOLWINDOW=0x80, WM_MOUSEACTIVATE=0x21, MA_NOACTIVATE=3;
+  static readonly Color Bg=Color.FromArgb(4,11,6), Border=Color.FromArgb(36,105,47), Accent=Color.FromArgb(114,255,124), Dim=Color.FromArgb(81,148,88), KeyBg=Color.FromArgb(8,24,12), Hover=Color.FromArgb(20,50,24);
+  sealed class Key {
+    public Panel Box; public Label Label; public string En,Ru; public Func<bool> Action;
+    public Key(Panel box,Label label,string en,string ru,Func<bool> action){Box=box;Label=label;En=en;Ru=ru;Action=action;}
+  }
+  System.Collections.Generic.List<Key> keys=new System.Collections.Generic.List<Key>(); Label lang,status,header; Key shiftKey;
+  Timer timer,statusTimer,micTimer,deleteRepeatTimer; Control deleteRepeatOwner; IntPtr deleteRepeatWindow; const int DeleteRepeatDelay=400,DeleteRepeatInterval=65; SearchTracker searchTracker; Key searchKey,micKey,dictationKey; ToolTip tips; bool dragging,shift,resizing; Point startMouse,startWindow,resizeStartMouse; Point resizeAnchor;
+  float scaleFactor=1f,resizeStartScale=1f;
+  const int BaseWidth=448,BaseHeight=220;
+  const float MinScale=.70f,MaxScale=2.5f;
+  Panel resizeGrip; Label scaleMinus,scalePlus;
+  sealed class LayoutRecord {
+    public Control Target; public Rectangle Original; public float FontSize; public FontStyle Style; public string Family;
+    public LayoutRecord(Control control){
+      Target=control;Original=control.Bounds;
+      if(control is Label){FontSize=control.Font.SizeInPoints;Style=control.Font.Style;Family=control.Font.FontFamily.Name;}
+    }
+  }
+  readonly System.Collections.Generic.List<LayoutRecord> scaleLayout=new System.Collections.Generic.List<LayoutRecord>(); string current="EN";
+  public RetroPanel(){
+    Text="RetroKeys";AutoScaleMode=AutoScaleMode.None;DoubleBuffered=true;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;BackColor=Bg;ClientSize=new Size(BaseWidth,BaseHeight);StartPosition=FormStartPosition.Manual;
+    Rectangle a=Screen.PrimaryScreen.WorkingArea;Location=new Point(a.Right-Width-18,a.Bottom-Height-18);Font=new Font("Consolas",10,FontStyle.Regular);
+    header=LabelAt("RETROKEYS  ::  V3.7  /  n13",Accent,11,FontStyle.Bold,new Rectangle(11,5,320,25));header.Cursor=Cursors.SizeAll;header.MouseDown+=DragDown;header.MouseMove+=DragMove;header.MouseUp+=DragUp;Controls.Add(header);
+    scaleMinus=LabelAt("[-]",Accent,10,FontStyle.Bold,new Rectangle(339,5,28,25));
+    scalePlus=LabelAt("[+]",Accent,10,FontStyle.Bold,new Rectangle(371,5,28,25));
+    foreach(Label l in new Label[]{scaleMinus,scalePlus}){l.Cursor=Cursors.Hand;l.TextAlign=ContentAlignment.MiddleCenter;Controls.Add(l);}
+    scaleMinus.Click+=(s,e)=>ScaleTo(scaleFactor-.12f,Location);
+    scalePlus.Click+=(s,e)=>ScaleTo(scaleFactor+.12f,Location);
+    Label close=LabelAt("[X]",Accent,10,FontStyle.Bold,new Rectangle(406,5,32,25));close.Cursor=Cursors.Hand;close.TextAlign=ContentAlignment.MiddleCenter;close.Click+=(s,e)=>Close();Controls.Add(close);
+    AddKey("RU / EN","RU / EN",10,34,76,32,()=>Native.Chord(0x5B,0x20));
+    AddKey(",",",",90,34,32,32,()=>Native.Text(','));
+    AddKey(".",".",126,34,32,32,()=>Native.Text('.'));
+    Key back=AddKey("\u2190","\u2190",162,34,100,32,()=>Native.Tap(0x08));
+    back.Label.Text="";
+    back.Label.AccessibleName="Backspace";
+    back.Label.Paint+=(s,e)=>{var state=e.Graphics.Save();try{e.Graphics.ScaleTransform(back.Label.Width/100f,back.Label.Height/32f);DrawOutlineArrow(e.Graphics);}finally{e.Graphics.Restore(state);}};
+    AddKey("/","/",266,34,32,32,()=>Native.Text('/'));
+    dictationKey=AddKey("MIC","MIC",302,34,41,32,()=>Native.Chord(0x5B,0x48));
+    micKey=AddKey("MUTE","MUTE",347,34,41,32,()=>true);
+    micKey.Label.Text="--";micKey.Label.AccessibleName="Toggle default microphone mute";
+    micKey.Label.ForeColor=Dim;
+    searchKey=AddKey("SEARCH","SEARCH",392,34,46,32,()=>true);
+    searchKey.Label.Text="";
+    searchKey.Label.AccessibleName="Restore last search field";
+    searchKey.Label.Paint+=(s,e)=>{var state=e.Graphics.Save();try{e.Graphics.ScaleTransform(searchKey.Label.Width/46f,searchKey.Label.Height/32f);DrawSearchIcon(e.Graphics);}finally{e.Graphics.Restore(state);}};
+    tips=new ToolTip();
+    tips.SetToolTip(dictationKey.Label,"\u0413\u043E\u043B\u043E\u0441\u043E\u0432\u043E\u0439 \u0432\u0432\u043E\u0434 (Win+H)");
+    tips.SetToolTip(micKey.Label,"\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C / \u0432\u044B\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043E\u0441\u043D\u043E\u0432\u043D\u043E\u0439 \u043C\u0438\u043A\u0440\u043E\u0444\u043E\u043D");
+    micTimer=new Timer();micTimer.Interval=1200;micTimer.Tick+=(s,e)=>RefreshMicState();
+    Shown+=(s,e)=>{RefreshMicState();micTimer.Start();};
+    tips.SetToolTip(searchKey.Label,"\u0412\u0435\u0440\u043D\u0443\u0442\u044C\u0441\u044F \u043A \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0435\u043C\u0443 \u043F\u043E\u043B\u044E \u043F\u043E\u0438\u0441\u043A\u0430");
+    Shown+=(s,e)=>{searchTracker=new SearchTracker();};
+    AddRow("\u0060qwertyuiop[]","ёйцукенгшщзхъ",73);
+    AddRow("asdfghjkl;'","фывапролджэ",104);
+    AddRow("zxcvbnm,./","ячсмитьбю.",135);
+    shiftKey=AddKey("SHIFT","SHIFT",10,167,70,30,()=>{shift=!shift;RefreshLayout();return true;});
+    AddKey("SPACE","SPACE",85,167,183,30,()=>Native.Text(' '));
+    AddKey("?","?",273,167,31,30,()=>Native.Text('?'));
+    AddKey("BKSP","BKSP",309,167,63,30,()=>Native.Tap(0x08));
+    AddKey("ENTER","ENTER",377,167,61,30,()=>Native.Tap(0x0D));
+    lang=LabelAt("LAYOUT: --",Accent,8,FontStyle.Bold,new Rectangle(10,201,125,16));Controls.Add(lang);
+    status=LabelAt("READY  /  ALWAYS ON TOP",Dim,8,FontStyle.Regular,new Rectangle(137,201,289,16));status.TextAlign=ContentAlignment.MiddleRight;Controls.Add(status);
+    resizeGrip=new Panel();resizeGrip.Bounds=new Rectangle(430,202,16,16);
+    resizeGrip.Cursor=Cursors.SizeNWSE;resizeGrip.AccessibleName="Resize keyboard";resizeGrip.BackColor=Bg;
+    resizeGrip.Paint+=(s,e)=>DrawResizeGrip(e.Graphics,resizeGrip.Width,resizeGrip.Height);
+    resizeGrip.MouseDown+=ResizeDown;resizeGrip.MouseMove+=ResizeMove;resizeGrip.MouseUp+=ResizeUp;
+    resizeGrip.MouseCaptureChanged+=(s,e)=>{if(!resizeGrip.Capture)resizing=false;};
+    Controls.Add(resizeGrip);
+    tips.SetToolTip(resizeGrip,"\u041F\u043E\u0442\u044F\u043D\u0438\u0442\u0435 \u0434\u043B\u044F \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0440\u0430\u0437\u043C\u0435\u0440\u0430");
+    tips.SetToolTip(scalePlus,"Zoom in");tips.SetToolTip(scaleMinus,"Zoom out");
+    RecordLayout(this);
+
+
+    timer=new Timer();timer.Interval=180;timer.Tick+=(s,e)=>RefreshLayout();timer.Start();
+    statusTimer=new Timer();statusTimer.Interval=1000;statusTimer.Tick+=(s,e)=>{statusTimer.Stop();status.Text="READY  /  ALWAYS ON TOP";};
+    deleteRepeatTimer=new Timer();deleteRepeatTimer.Interval=DeleteRepeatDelay;deleteRepeatTimer.Tick+=(s,e)=>DeleteRepeatTick();
+    FormClosed+=(s,e)=>{EndDeleteRepeat();deleteRepeatTimer.Dispose();timer.Stop();statusTimer.Stop();if(micTimer!=null)micTimer.Stop();if(searchTracker!=null)searchTracker.Dispose();if(tips!=null)tips.Dispose();};
+    RefreshLayout();
+  }
+  protected override bool ShowWithoutActivation {get{return true;}}
+  protected override CreateParams CreateParams {get{CreateParams p=base.CreateParams;p.ExStyle|=WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW;return p;}}
+  protected override void WndProc(ref Message m){if(m.Msg==WM_MOUSEACTIVATE){m.Result=(IntPtr)MA_NOACTIVATE;return;}base.WndProc(ref m);}
+  protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);using(Pen p=new Pen(Border)){e.Graphics.DrawRectangle(p,0,0,ClientSize.Width-1,ClientSize.Height-1);e.Graphics.DrawLine(p,ScalePixel(10),ScalePixel(30),ScalePixel(437),ScalePixel(30));}}
+  Label LabelAt(string text,Color color,float size,FontStyle style,Rectangle bounds){
+    Label label=new Label();label.Text=text;label.ForeColor=color;label.BackColor=Color.Transparent;label.Font=new Font("Consolas",size,style);label.Bounds=bounds;label.TextAlign=ContentAlignment.MiddleLeft;return label;
+  }
+  void AddRow(string english,string russian,int y){
+    if(english.Length!=russian.Length)throw new InvalidOperationException("Layout row lengths differ.");
+    const int w=30,gap=3;int x=(ClientSize.Width-(english.Length*w+(english.Length-1)*gap))/2;
+    for(int i=0;i<english.Length;i++){AddKey(english[i].ToString(),russian[i].ToString(),x+i*(w+gap),y,w,27,null);}
+  }
+  Key AddKey(string en,string ru,int x,int y,int w,int h,Func<bool> action){
+    Panel box=new Panel();box.Bounds=new Rectangle(x,y,w,h);box.BackColor=KeyBg;box.Cursor=Cursors.Hand;
+    Label label=LabelAt(en,KeyColor(en,y,action==null),action==null?13:10,FontStyle.Bold,new Rectangle(0,0,w,h));label.TextAlign=ContentAlignment.MiddleCenter;label.Cursor=Cursors.Hand;
+    Key key=new Key(box,label,en,ru,action);keys.Add(key);
+    box.Paint+=(s,e)=>{using(Pen p=new Pen(key==shiftKey&&shift?Accent:Border)){e.Graphics.DrawRectangle(p,0,0,box.ClientSize.Width-1,box.ClientSize.Height-1);}};
+    EventHandler enter=(s,e)=>{box.BackColor=Hover;};
+    EventHandler leave=(s,e)=>{if(!box.ClientRectangle.Contains(box.PointToClient(Cursor.Position)))box.BackColor=KeyBg;};
+    EventHandler click=(s,e)=>Activate(key);
+    foreach(Control c in new Control[]{box,label}){
+      c.MouseEnter+=enter;c.MouseLeave+=leave;
+      if(IsDeleteKey(en)){
+        c.MouseDown+=(s,e)=>{if(e.Button==MouseButtons.Left)BeginDeleteRepeat((Control)s,key);};
+        c.MouseUp+=(s,e)=>{if(e.Button==MouseButtons.Left)EndDeleteRepeat();};
+        c.MouseCaptureChanged+=(s,e)=>{if(deleteRepeatOwner==(Control)s && !((Control)s).Capture)EndDeleteRepeat();};
+      }else c.Click+=click;
+    }
+    box.Controls.Add(label);Controls.Add(box);return key;
+  }
+  static bool IsDeleteKey(string en){return en=="\u2190" || en=="BKSP";}
+  static bool CanRepeatDelete(bool held,bool captured,IntPtr originalWindow,IntPtr foregroundWindow){
+    return held && captured && originalWindow!=IntPtr.Zero && originalWindow==foregroundWindow;
+  }
+  void BeginDeleteRepeat(Control owner,Key key){
+    EndDeleteRepeat();
+    IntPtr target=Native.GetForegroundWindow();
+    if(target==IntPtr.Zero || target==Handle)return;
+    deleteRepeatOwner=owner;deleteRepeatWindow=target;
+    owner.Capture=true;
+    if(deleteRepeatOwner!=owner || !owner.Capture){EndDeleteRepeat();return;}
+    Activate(key); // A short press sends exactly one Backspace at mouse-down.
+    deleteRepeatTimer.Interval=DeleteRepeatDelay;deleteRepeatTimer.Start();
+  }
+  void EndDeleteRepeat(){
+    Control old=deleteRepeatOwner;
+    deleteRepeatOwner=null;deleteRepeatWindow=IntPtr.Zero;
+    if(deleteRepeatTimer!=null)deleteRepeatTimer.Stop();
+    if(old!=null && !old.IsDisposed && old.Capture)old.Capture=false;
+  }
+  void DeleteRepeatTick(){
+    if(deleteRepeatOwner==null || !CanRepeatDelete(
+      (Control.MouseButtons & MouseButtons.Left)!=0,
+      deleteRepeatOwner.Capture,deleteRepeatWindow,Native.GetForegroundWindow())){
+      EndDeleteRepeat();return;
+    }
+    if(!Native.Tap(0x08)){EndDeleteRepeat();return;}
+    deleteRepeatTimer.Interval=DeleteRepeatInterval;
+  }
+  int ScalePixel(int n){return (int)Math.Round(n*scaleFactor);}
+  void RecordLayout(Control parent){
+    foreach(Control c in parent.Controls){scaleLayout.Add(new LayoutRecord(c));RecordLayout(c);}
+  }
+  void ScaleTo(float requested,Point anchor){
+    Rectangle area=Screen.FromPoint(anchor).WorkingArea;
+    float limit=Math.Min(MaxScale,Math.Min(area.Width/(float)BaseWidth,area.Height/(float)BaseHeight));
+    float low=Math.Min(MinScale,limit);
+    float next=Math.Max(low,Math.Min(limit,requested));
+    int w=(int)Math.Round(BaseWidth*next),h=(int)Math.Round(BaseHeight*next);
+    if(w==ClientSize.Width && h==ClientSize.Height)return;
+    scaleFactor=next;
+    SuspendLayout();
+    try{
+      ClientSize=new Size(w,h);
+      foreach(LayoutRecord r in scaleLayout){
+        if(r.Target.IsDisposed)continue;
+        Rectangle b=r.Original;
+        int left=ScalePixel(b.Left),top=ScalePixel(b.Top);
+        if(r.Target is Label && r.Target.Parent is Panel && b.Left==0 && b.Top==0)
+          r.Target.Bounds=r.Target.Parent.ClientRectangle;
+        else r.Target.Bounds=new Rectangle(left,top,Math.Max(1,ScalePixel(b.Right)-left),Math.Max(1,ScalePixel(b.Bottom)-top));
+        if(r.FontSize>0){
+          Font old=r.Target.Font;
+          r.Target.Font=new Font(r.Family,Math.Max(5f,r.FontSize*scaleFactor),r.Style,GraphicsUnit.Point);
+          old.Dispose();
+        }
+        r.Target.Invalidate();
+      }
+      Location=new Point(Math.Max(area.Left,Math.Min(anchor.X,area.Right-Width)),Math.Max(area.Top,Math.Min(anchor.Y,area.Bottom-Height)));
+    }finally{ResumeLayout(false);Invalidate(true);}
+  }
+  void DrawResizeGrip(Graphics g,int w,int h){
+    g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+    using(Pen p=new Pen(Dim,Math.Max(1f,scaleFactor))){
+      for(int i=1;i<=3;i++){float d=i*4f*scaleFactor;g.DrawLine(p,w-d-1,h-2,w-2,h-d-1);}
+    }
+  }
+  void ResizeDown(object sender,MouseEventArgs e){
+    if(e.Button!=MouseButtons.Left)return;
+    resizing=true;resizeStartMouse=Cursor.Position;resizeStartScale=scaleFactor;resizeAnchor=Location;resizeGrip.Capture=true;
+  }
+  void ResizeMove(object sender,MouseEventArgs e){
+    if(!resizing)return;
+    if((Control.MouseButtons&MouseButtons.Left)==0){resizing=false;resizeGrip.Capture=false;return;}
+    Point p=Cursor.Position;
+    float dx=(p.X-resizeStartMouse.X)/(float)BaseWidth,dy=(p.Y-resizeStartMouse.Y)/(float)BaseHeight;
+    float change=Math.Abs(dx)>Math.Abs(dy)?dx:dy;
+    ScaleTo(resizeStartScale+change,resizeAnchor);
+  }
+  void ResizeUp(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Left){resizing=false;resizeGrip.Capture=false;}}
+  bool LayoutFits(Control parent){
+    foreach(Control c in parent.Controls){
+      if(!parent.ClientRectangle.Contains(c.Bounds))return false;
+      foreach(Control other in parent.Controls)if(c!=other && c.Bounds.IntersectsWith(other.Bounds))return false;
+      if(!LayoutFits(c))return false;
+    }
+    return true;
+  }
+  void DrawOutlineArrow(Graphics g){
+    Point[] arrow={new Point(24,16),new Point(38,6),new Point(38,12),new Point(76,12),new Point(76,20),new Point(38,20),new Point(38,26)};
+    g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+    using(Pen outline=new Pen(Color.FromArgb(224,255,229),1.6f)){
+      outline.LineJoin=System.Drawing.Drawing2D.LineJoin.Round;
+      g.DrawPolygon(outline,arrow);
+    }
+  }
+  void DrawSearchIcon(Graphics g){
+    g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+    using(Pen p=new Pen(Color.FromArgb(117,239,255),2f)){
+      p.StartCap=System.Drawing.Drawing2D.LineCap.Round;p.EndCap=System.Drawing.Drawing2D.LineCap.Round;
+      g.DrawEllipse(p,12,5,15,15);g.DrawLine(p,25,18,33,26);
+    }
+  }
+  Color KeyColor(string en,int y,bool letter){
+    if(letter){return y==73?Color.FromArgb(117,239,255):y==104?Accent:Color.FromArgb(255,220,112);}
+    if(en=="RU / EN"||en=="SHIFT")return Color.FromArgb(117,239,255);
+    if(en==","||en=="."||en=="?")return Color.FromArgb(255,220,112);
+    if(en=="MIC"||en=="/")return Color.FromArgb(255,126,207);
+    if(en=="BKSP")return Color.FromArgb(255,157,92);
+    if(en=="ENTER")return Color.FromArgb(185,155,255);
+    return Accent;
+  }
+  string TextFor(Key key){string t=current=="RU"?key.Ru:key.En;return shift&&key.Action==null?t.ToUpperInvariant():t;}
+  void RefreshLayout(){
+    string actual=Native.Language();if(actual=="RU"||actual=="EN")current=actual;
+    foreach(Key k in keys){if(k.Action==null)k.Label.Text=TextFor(k);}
+    if(shiftKey!=null){shiftKey.Label.Text=shift?"SHIFT*":"SHIFT";shiftKey.Box.BackColor=shift?Hover:KeyBg;shiftKey.Box.Invalidate();}
+    if(lang!=null)lang.Text="LAYOUT: "+current;
+  }
+  void ShowMicState(bool available,bool muted){
+    micKey.Label.Text=available?(muted?"OFF":"ON"):"--";
+    micKey.Label.ForeColor=available?(muted?Color.FromArgb(255,157,92):Accent):Dim;
+  }
+  void RefreshMicState(){bool muted;bool available=Microphone.ReadMute(out muted);ShowMicState(available,muted);}
+  void Activate(Key key){
+    RefreshLayout();
+    if(key==micKey){
+      bool muted;bool changed=Microphone.Toggle(out muted);
+      if(changed)ShowMicState(true,muted);else RefreshMicState();
+      status.ForeColor=changed?Accent:Dim;
+      status.Text=changed?(muted?"MIC > MUTED":"MIC > UNMUTED"):"MIC > NOT AVAILABLE";
+      statusTimer.Stop();statusTimer.Start();return;
+    }
+    if(key==searchKey){
+      if(searchTracker==null){status.Text="SEARCH > NOT READY";return;}
+      statusTimer.Stop();status.Text="SEARCH > RESTORING...";
+      searchTracker.Request(result=>{
+        if(IsDisposed || !IsHandleCreated)return;
+        try{BeginInvoke((Action)(()=>{
+          if(IsDisposed)return;
+          status.ForeColor=result=="SEARCH > RESTORED"?Accent:Dim;
+          status.Text=result;statusTimer.Stop();statusTimer.Start();
+        }));}catch(InvalidOperationException){}
+      });
+      return;
+    }
+    bool ok;
+    if(key.Action!=null){ok=key.Action();}
+    else {string t=TextFor(key);ok=Native.Text(t[0]);if(shift){shift=false;RefreshLayout();}}
+    status.ForeColor=ok?Accent:Dim;status.Text=ok?"SENT  >  "+key.En:"INPUT BLOCKED  /  CHECK TARGET";
+    statusTimer.Stop();statusTimer.Start();
+  }
+  void DragDown(object s,MouseEventArgs e){if(e.Button==MouseButtons.Left){dragging=true;startMouse=Cursor.Position;startWindow=Location;header.Capture=true;}}
+  void DragMove(object s,MouseEventArgs e){if(dragging){Point p=Cursor.Position;Location=new Point(startWindow.X+p.X-startMouse.X,startWindow.Y+p.Y-startMouse.Y);}}
+  void DragUp(object s,MouseEventArgs e){dragging=false;header.Capture=false;}
+  public bool SelfTest(){
+    string en="",ru="";foreach(Key k in keys){if(k.Action==null){en+=k.En;ru+=k.Ru;}}
+    foreach(char c in "abcdefghijklmnopqrstuvwxyz")if(en.IndexOf(c)<0)return false;
+    foreach(char c in "абвгдеёжзийклмнопрстуфхцчшщъыьэюя")if(ru.IndexOf(c)<0)return false;
+        bool hasDelete=false, hasSlash=false, hasSignature=false, hasSearch=false, hasQuestion=false, hasMic=false, hasDictation=false;
+    foreach(Key k in keys){
+      if(k.En=="\u2190" && k.Label.Text=="" && k.Box.Left==162 && k.Box.Top==34 && k.Box.Width>=100 && k.Action!=null) hasDelete=true;
+      if(k.En=="/" && k.Box.Top==34 && k.Action!=null)hasSlash=true;
+      if(k.En=="?" && k.Ru=="?" && k.Box.Width==31 && k.Box.Top==167 && k.Action!=null)hasQuestion=true;
+      if(k==searchKey && k.Box.Top==34 && k.Box.Left==392 && k.Label.Text=="")hasSearch=true;
+      if(k==micKey && k.En=="MUTE" && k.Box.Left==347 && k.Label.Text=="--")hasMic=true;
+      if(k==dictationKey && k.En=="MIC" && k.Box.Left==302)hasDictation=true;
+    }
+    foreach(Control c in Controls){
+      if(!ClientRectangle.Contains(c.Bounds))return false;
+      if(c==header && c.Text.Contains("V3.7  /  n13"))hasSignature=true;
+      foreach(Control other in Controls){if(c!=other && c.Bounds.IntersectsWith(other.Bounds))return false;}
+    }
+        using(var bmp=new Bitmap(100,32))
+    using(var g=Graphics.FromImage(bmp)){
+      DrawOutlineArrow(g);
+      if(bmp.GetPixel(50,16).A!=0 || bmp.GetPixel(50,12).A==0 || bmp.GetPixel(16,16).A!=0 || bmp.GetPixel(84,16).A!=0)return false;
+    }
+        using(var bmp=new Bitmap(46,32))
+    using(var g=Graphics.FromImage(bmp)){DrawSearchIcon(g);if(bmp.GetPixel(19,5).A==0 || bmp.GetPixel(19,12).A!=0)return false;}
+    if(!SearchTracker.SearchMarker("Search chats") || !SearchTracker.SearchMarker("SearchBox") ||
+       !SearchTracker.SearchMarker("\u041F\u043E\u0438\u0441\u043A \u0432 \u043F\u0430\u043F\u043A\u0435") ||
+       SearchTracker.SearchMarker("Password") || SearchTracker.SearchMarker("Message") ||
+       SearchTracker.SearchMarker("Research notes"))return false;
+        IntPtr testWindow=new IntPtr(123);
+    if(!IsDeleteKey("\u2190") || !IsDeleteKey("BKSP") || IsDeleteKey("SPACE") ||
+       DeleteRepeatDelay<300 || DeleteRepeatInterval>100 ||
+       !CanRepeatDelete(true,true,testWindow,testWindow) ||
+       CanRepeatDelete(false,true,testWindow,testWindow) ||
+       CanRepeatDelete(true,false,testWindow,testWindow) ||
+       CanRepeatDelete(true,true,testWindow,new IntPtr(124)))return false;
+        Point oldLocation=Location;
+    ScaleTo(1.40f,oldLocation);
+    if(ClientSize.Width<=BaseWidth || !LayoutFits(this))return false;
+    ScaleTo(.75f,oldLocation);
+    if(ClientSize.Width>=BaseWidth || !LayoutFits(this))return false;
+    ScaleTo(1f,oldLocation);
+    if(ClientSize.Width!=BaseWidth || ClientSize.Height!=BaseHeight || !LayoutFits(this))return false;
+    return hasDelete && hasSlash && hasSignature && hasSearch && hasQuestion && hasMic && hasDictation && keys.Count==47 && (CreateParams.ExStyle & WS_EX_NOACTIVATE)!=0 && Marshal.SizeOf(typeof(Native.INPUT))==(IntPtr.Size==8?40:28);
+  }
+ }
+ static class Program {
+  [STAThread] static int Main(string[] args){
+    if(args.Length>0 && args[0]=="--miccheck"){bool muted;return Microphone.ReadMute(out muted)?0:3;}
+    Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+    using(var panel=new RetroPanel()){if(args.Length>0 && args[0]=="--selftest")return panel.SelfTest()?0:2;Application.Run(panel);return 0;}
+  }
+ }
+}

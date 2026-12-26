@@ -4,7 +4,7 @@
 
 Designed for people with disabilities, limited mobility or temporary injuries who use a computer with one hand or prefer voice input. Special buttons reduce the need for physical key combinations.
 
-![RetroKeys One 4.4](screenshot.png)
+![RetroKeys One 4.5](screenshot.png)
 
 [Download RetroKeysOne.exe](../../releases/latest)
 
@@ -33,3 +33,5 @@ Designed for people with disabilities, limited mobility or temporary injuries wh
 [Скачать](../../releases/latest) · Windows 10/11, .NET Framework 4.x. Проверено на Windows 11; файл без цифровой подписи. Возврат фокуса зависит от доступности поля в приложении.
 
 No installer, telemetry or account required. Build: `powershell -File .\build.ps1` · MIT · by n13.
+
+**Companion mouse control / Управление мышью:** [OneClick Focus](https://github.com/Naaax1/OneClick).

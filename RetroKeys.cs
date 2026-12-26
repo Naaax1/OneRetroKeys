@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms; using System.Windows.Automation;
@@ -228,7 +228,7 @@ namespace RetroKeys {
   System.Collections.Generic.List<Key> keys=new System.Collections.Generic.List<Key>(); Label lang,status,header; Key shiftKey;
   Timer timer,statusTimer,micTimer,deleteRepeatTimer; Control deleteRepeatOwner; IntPtr deleteRepeatWindow; const int DeleteRepeatDelay=400,DeleteRepeatInterval=65; SearchTracker searchTracker; Key searchKey,micKey,dictationKey; ToolTip tips; bool dragging,shift,resizing; Point startMouse,startWindow,resizeStartMouse; Point resizeAnchor;
   float scaleFactor=1f,resizeStartScale=1f;
-  const int BaseWidth=448,BaseHeight=246,OneHeight=272;
+  const int BaseWidth=448,BaseHeight=246,OneHeight=272,DigitHeight=34;
   int opacityPercent=100;
   Label opacityLabel,opacityLess,opacityMore;
   void ChangeOpacity(int value){opacityPercent=Math.Max(40,Math.Min(100,value));Opacity=opacityPercent/100.0;opacityLabel.Text=opacityPercent.ToString()+"%";}
@@ -236,7 +236,11 @@ namespace RetroKeys {
   int oneMode=0; bool ctrl,alt,win; Key ctrlKey,altKey,winKey;
   Label modeButton;
   readonly System.Collections.Generic.List<Key> oneKeys=new System.Collections.Generic.List<Key>();
-  int CurrentBaseHeight{get{return oneMode==0?BaseHeight:OneHeight;}}
+  readonly System.Collections.Generic.List<Key> digitKeys=new System.Collections.Generic.List<Key>(); bool digitsShown; Label digitsButton;
+  int CurrentBaseHeight{get{return (oneMode==0?BaseHeight:OneHeight)+(digitsShown?DigitHeight:0);}}
+  bool IsDigitBox(Control control){foreach(Key k in digitKeys)if(k.Box==control)return true;return false;}
+  bool IsHiddenBox(Control control){return (oneMode==0&&IsOneBox(control))||(!digitsShown&&IsDigitBox(control));}
+  void SetDigits(bool show){if(digitsShown==show)return;EndDeleteRepeat();int oldBottom=Bottom;digitsShown=show;digitsButton.Text=show?"123 -":"123 +";foreach(Key k in digitKeys)k.Box.Visible=show;ScaleTo(scaleFactor,new Point(Left,oldBottom-ScalePixel(CurrentBaseHeight)),true);}
   int PendingMask{get{return (ctrl?1:0)|(alt?2:0)|(shift?4:0)|(win?8:0);}}
   void ClearModifiers(){ctrl=false;alt=false;shift=false;win=false;RefreshLayout();}
   bool SendVirtual(ushort vk){int mask=PendingMask;ClearModifiers();return Native.Modified(mask,vk);}
@@ -275,7 +279,7 @@ namespace RetroKeys {
   public RetroPanel(){
     Text="RetroKeys One";AutoScaleMode=AutoScaleMode.None;DoubleBuffered=true;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;BackColor=Bg;ClientSize=new Size(BaseWidth,BaseHeight);StartPosition=FormStartPosition.Manual;
     Rectangle a=Screen.PrimaryScreen.WorkingArea;Location=new Point(a.Right-Width-18,a.Bottom-Height-18);Font=new Font("Consolas",10,FontStyle.Regular);
-    header=LabelAt("RETROKEYS ONE 4.4 / n13",Accent,10,FontStyle.Bold,new Rectangle(11,5,195,25));header.Cursor=Cursors.SizeAll;header.MouseDown+=DragDown;header.MouseMove+=DragMove;header.MouseUp+=DragUp;Controls.Add(header);
+    header=LabelAt("RETROKEYS ONE 4.5 / n13",Accent,10,FontStyle.Bold,new Rectangle(11,5,195,25));header.Cursor=Cursors.SizeAll;header.MouseDown+=DragDown;header.MouseMove+=DragMove;header.MouseUp+=DragUp;Controls.Add(header);
     modeButton=LabelAt("ONE",Color.FromArgb(117,239,255),10,FontStyle.Bold,new Rectangle(207,5,62,25));
     modeButton.TextAlign=ContentAlignment.MiddleCenter;modeButton.Cursor=Cursors.Hand;modeButton.AccessibleName="Cycle classic, left and right hand modes";
     modeButton.Click+=(s,e)=>SetMode((oneMode+1)%3,true);Controls.Add(modeButton);
@@ -354,8 +358,10 @@ namespace RetroKeys {
     }
     tips.SetToolTip(modeButton,"Classic / left hand / right hand. Click to switch.");
     foreach(Key k in oneKeys){k.Label.AccessibleName=k.En; tips.SetToolTip(k.Label,k.En=="WIN+"?"Press WIN+ and then a letter, e.g. E (Explorer)":k.En=="ALL"?"Select all (Ctrl+A)":k.En);}
+    for(int i=0;i<10;i++){char digit="1234567890"[i];ushort vk=(ushort)(0x30+digit-'0');Key k=AddKey(digit.ToString(),digit.ToString(),10+i*43,227,41,30,()=>SendVirtual(vk));k.Label.Font=new Font("Consolas",13,FontStyle.Bold);k.Label.ForeColor=Color.FromArgb(255,220,112);k.Label.AccessibleName="Digit "+digit;digitKeys.Add(k);k.Box.Visible=false;}
     lang=LabelAt("LAYOUT: --",Accent,8,FontStyle.Bold,new Rectangle(10,227,125,16));Controls.Add(lang);
-    status=LabelAt("READY  /  ALWAYS ON TOP",Dim,8,FontStyle.Regular,new Rectangle(137,227,289,16));status.TextAlign=ContentAlignment.MiddleRight;Controls.Add(status);
+    digitsButton=LabelAt("123 +",Color.FromArgb(255,220,112),9,FontStyle.Bold,new Rectangle(137,227,52,16));digitsButton.Cursor=Cursors.Hand;digitsButton.TextAlign=ContentAlignment.MiddleCenter;digitsButton.AccessibleName="Show or hide number keys";digitsButton.Click+=(s,e)=>SetDigits(!digitsShown);digitsButton.Paint+=(s,e)=>{using(Pen p=new Pen(Border))e.Graphics.DrawRectangle(p,0,0,digitsButton.Width-1,digitsButton.Height-1);};Controls.Add(digitsButton);tips.SetToolTip(digitsButton,"Show / hide number row");
+    status=LabelAt("READY  /  ALWAYS ON TOP",Dim,8,FontStyle.Regular,new Rectangle(193,227,233,16));status.TextAlign=ContentAlignment.MiddleRight;Controls.Add(status);
     resizeGrip=new Panel();resizeGrip.Bounds=new Rectangle(430,228,16,16);
     resizeGrip.Cursor=Cursors.SizeNWSE;resizeGrip.AccessibleName="Resize keyboard";resizeGrip.BackColor=Bg;
     resizeGrip.Paint+=(s,e)=>DrawResizeGrip(e.Graphics,resizeGrip.Width,resizeGrip.Height);
@@ -450,7 +456,9 @@ namespace RetroKeys {
       foreach(LayoutRecord r in scaleLayout){
         if(r.Target.IsDisposed)continue;
         Rectangle b=r.Original;
-        if(oneMode!=0 && (r.Target==lang||r.Target==status||r.Target==resizeGrip))b.Offset(0,OneHeight-BaseHeight);
+        bool footer=r.Target==lang||r.Target==status||r.Target==resizeGrip||r.Target==digitsButton;
+        if(oneMode!=0 && (footer||IsDigitBox(r.Target)))b.Offset(0,OneHeight-BaseHeight);
+        if(digitsShown&&footer)b.Offset(0,DigitHeight);
         if(oneMode==2){foreach(Key k in oneKeys)if(r.Target==k.Box){b.X=BaseWidth-b.Right;break;}}
         int left=ScalePixel(b.Left),top=ScalePixel(b.Top);
         if(r.Target is Label && r.Target.Parent is Panel && b.Left==0 && b.Top==0)
@@ -487,9 +495,9 @@ namespace RetroKeys {
   void ResizeUp(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Left){resizing=false;resizeGrip.Capture=false;}}
   bool LayoutFits(Control parent){
     foreach(Control c in parent.Controls){
-      if(oneMode==0 && IsOneBox(c))continue;
+      if(IsHiddenBox(c))continue;
       if(!parent.ClientRectangle.Contains(c.Bounds))return false;
-      foreach(Control other in parent.Controls)if(c!=other && !(oneMode==0&&IsOneBox(other)) && c.Bounds.IntersectsWith(other.Bounds))return false;
+      foreach(Control other in parent.Controls)if(c!=other && !IsHiddenBox(other) && c.Bounds.IntersectsWith(other.Bounds))return false;
       if(!LayoutFits(c))return false;
     }
     return true;
@@ -565,6 +573,7 @@ namespace RetroKeys {
   void DragMove(object s,MouseEventArgs e){if(dragging){Point p=Cursor.Position;Location=new Point(startWindow.X+p.X-startMouse.X,startWindow.Y+p.Y-startMouse.Y);}}
   void DragUp(object s,MouseEventArgs e){dragging=false;header.Capture=false;}
   public void StartOneHand(){SetMode(2,true);}
+  public void PreviewDigits(){SetDigits(true);}
   public bool SelfTest(){
     string en="",ru="";foreach(Key k in keys){if(k.Action==null){en+=k.En;ru+=k.Ru;}}
     foreach(char c in "abcdefghijklmnopqrstuvwxyz")if(en.IndexOf(c)<0)return false;
@@ -579,10 +588,10 @@ namespace RetroKeys {
       if(k==dictationKey && k.En=="MIC" && k.Box.Left==302)hasDictation=true;
     }
     foreach(Control c in Controls){
-      if(IsOneBox(c))continue;
+      if(IsHiddenBox(c))continue;
       if(!ClientRectangle.Contains(c.Bounds))return false;
-      if(c==header && c.Text.Contains("ONE 4.4 / n13"))hasSignature=true;
-      foreach(Control other in Controls){if(c!=other && !IsOneBox(other) && c.Bounds.IntersectsWith(other.Bounds))return false;}
+      if(c==header && c.Text.Contains("ONE 4.5 / n13"))hasSignature=true;
+      foreach(Control other in Controls){if(c!=other && !IsHiddenBox(other) && c.Bounds.IntersectsWith(other.Bounds))return false;}
     }
         using(var bmp=new Bitmap(100,32))
     using(var g=Graphics.FromImage(bmp)){
@@ -641,14 +650,19 @@ namespace RetroKeys {
     ScaleTo(.75f,oldLocation);if(!LayoutFits(this))return false;
     ScaleTo(1f,oldLocation);
     SetMode(0,false);if(ClientSize.Height!=BaseHeight||!LayoutFits(this))return false;
-    return hasDelete && hasSlash && hasSignature && hasSearch && hasQuestion && hasMic && hasDictation && keys.Count==63 && (CreateParams.ExStyle & WS_EX_NOACTIVATE)!=0 && Marshal.SizeOf(typeof(Native.INPUT))==(IntPtr.Size==8?40:28);
+    if(digitKeys.Count!=10||digitsShown||digitsButton.Text!="123 +")return false;
+    for(int i=0;i<10;i++){var dk=digitKeys[i];if(dk.En!="1234567890"[i].ToString()||dk.Action==null||dk.Box.Left!=10+i*43)return false;}
+    for(int m=0;m<3;m++){SetMode(m,false);int h=m==0?BaseHeight:OneHeight;SetDigits(true);if(!digitsShown||digitsButton.Text!="123 -"||ClientSize.Height!=h+DigitHeight||!LayoutFits(this)||digitKeys[0].Box.Top!=227+(m==0?0:26))return false;
+      ScaleTo(1.40f,oldLocation);if(!LayoutFits(this))return false;ScaleTo(.70f,oldLocation);if(!LayoutFits(this))return false;ScaleTo(1f,oldLocation);SetDigits(false);if(digitsShown||ClientSize.Height!=h||!LayoutFits(this))return false;}
+    SetMode(0,false);
+    return hasDelete && hasSlash && hasSignature && hasSearch && hasQuestion && hasMic && hasDictation && keys.Count==73 && (CreateParams.ExStyle & WS_EX_NOACTIVATE)!=0 && Marshal.SizeOf(typeof(Native.INPUT))==(IntPtr.Size==8?40:28);
   }
  }
  static class Program {
   [STAThread] static int Main(string[] args){
     if(args.Length>0 && args[0]=="--miccheck"){bool muted;return Microphone.ReadMute(out muted)?0:3;}
     Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
-    using(var panel=new RetroPanel()){if(args.Length>0 && args[0]=="--selftest")return panel.SelfTest()?0:2;panel.StartOneHand();Application.Run(panel);return 0;}
+    using(var panel=new RetroPanel()){if(args.Length>0 && args[0]=="--selftest")return panel.SelfTest()?0:2;panel.StartOneHand();if(args.Length>0&&args[0]=="--preview-digits"){panel.PreviewDigits();panel.Opacity=0;panel.Show();Application.DoEvents();using(var b=new Bitmap(panel.Width,panel.Height)){panel.DrawToBitmap(b,new Rectangle(0,0,b.Width,b.Height));b.Save(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"RetroKeysOne.v45.digits.png"));}return 0;}Application.Run(panel);return 0;}
   }
  }
 }
